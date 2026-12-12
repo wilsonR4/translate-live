@@ -1,0 +1,6 @@
+{
+  "name": "MarketDub Live",
+  "description": "Motor de doblaje y adaptación financiera en tiempo real para traders e inversores con Gemini Live API.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
