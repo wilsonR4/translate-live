@@ -19,8 +19,8 @@ export interface SessionConfig {
   voiceName: string;
 }
 
-const JITTER_BUFFER_TARGET_SEC = 0.1; // 100 ms target cushion
-const MAX_BUFFER_LAG_SEC = 1.8; // Safety overflow flush for extreme bursts
+const JITTER_BUFFER_TARGET_SEC = 0.11; // ~110 ms target cushion for dub playback
+const MAX_BUFFER_LAG_SEC = 0.5; // Auto-flush playback queue once accumulated lag > 500 ms
 
 function base64ToFloat32Pcm24k(base64: string): Float32Array {
   const binary = atob(base64);
@@ -138,6 +138,12 @@ export function useMarketDubSession() {
   const isSessionReadyRef = useRef<boolean>(false);
   const intentionalCloseRef = useRef<boolean>(false);
 
+  // Auto-reconnect state (exponential backoff) for unexpected WS closures
+  const configRef = useRef<SessionConfig | null>(null);
+  const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reconnectAttemptRef = useRef<number>(0);
+  const reconnectScheduledRef = useRef<boolean>(false);
+
   const balanceRef = useRef<number>(balance);
   const monitorMicRef = useRef<boolean>(monitorMicAudio);
   const sourceTypeRef = useRef<AudioSourceType>('tab');
@@ -243,7 +249,19 @@ export function useMarketDubSession() {
     (nextStatus: SessionStatus = 'idle') => {
       sessionAttemptIdRef.current++;
       isSessionReadyRef.current = false;
-      intentionalCloseRef.current = true;
+
+      const willReconnect =
+        reconnectScheduledRef.current && configRef.current !== null;
+      intentionalCloseRef.current = !willReconnect;
+
+      if (reconnectTimerRef.current !== null) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+      if (!willReconnect) {
+        reconnectAttemptRef.current = 0;
+      }
+      reconnectScheduledRef.current = false;
 
       if (rafIdRef.current !== null) {
         cancelAnimationFrame(rafIdRef.current);
@@ -251,6 +269,16 @@ export function useMarketDubSession() {
       }
 
       clearAudioBuffer();
+
+      // Keep the media stream alive while an auto-reconnect is pending so the
+      // user doesn't have to re-grant capture permissions.
+      if (!willReconnect && mediaStreamRef.current) {
+        for (const track of mediaStreamRef.current.getTracks()) {
+          track.onended = null;
+          track.stop();
+        }
+        mediaStreamRef.current = null;
+      }
 
       if (wsRef.current) {
         const ws = wsRef.current;
@@ -279,14 +307,6 @@ export function useMarketDubSession() {
           // Ignore
         }
         workletNodeRef.current = null;
-      }
-
-      if (mediaStreamRef.current) {
-        for (const track of mediaStreamRef.current.getTracks()) {
-          track.onended = null;
-          track.stop();
-        }
-        mediaStreamRef.current = null;
       }
 
       if (inputCtxRef.current) {
@@ -345,7 +365,8 @@ export function useMarketDubSession() {
 
       const now = ctx.currentTime;
 
-      // Automatic buffer cleanup: if queued audio drifts > 1.35s behind live, flush backlog immediately
+      // Automatic queue drain: if accumulated playback lag exceeds 500 ms,
+      // flush the backlog immediately so dubbed audio snaps back to live timing.
       if (nextStartTimeRef.current - now > MAX_BUFFER_LAG_SEC) {
         flushQueuedSources();
       }
@@ -388,11 +409,60 @@ export function useMarketDubSession() {
     [applyMixerGains, flushQueuedSources, isOriginalAudible]
   );
 
+  const startSessionRef = useRef<
+    ((config: SessionConfig, isReconnect?: boolean) => Promise<void>) | null
+  >(null);
+
+  // Exponential-backoff parameters for auto-reconnecting the Gemini Live WS.
+  const RECONNECT_BASE_DELAY_MS = 500;
+  const RECONNECT_MAX_DELAY_MS = 16000;
+  const RECONNECT_MAX_ATTEMPTS = 8;
+
+  const scheduleReconnect = useCallback(() => {
+    const config = configRef.current;
+    if (!config || reconnectTimerRef.current !== null) return;
+
+    const attempt = reconnectAttemptRef.current;
+    if (attempt >= RECONNECT_MAX_ATTEMPTS) {
+      setErrorMessage(
+        'No se pudo restablecer la conexión con Gemini Live tras varios intentos. Detén la sesión y vuelve a iniciarla.'
+      );
+      setStatus('error');
+      return;
+    }
+
+    reconnectAttemptRef.current = attempt + 1;
+    const delay = Math.min(
+      RECONNECT_BASE_DELAY_MS * Math.pow(2, attempt),
+      RECONNECT_MAX_DELAY_MS
+    );
+
+    setErrorMessage(
+      `Conexión perdida. Reconectando con Gemini Live (intento ${
+        attempt + 1
+      }/${RECONNECT_MAX_ATTEMPTS}) en ${(delay / 1000).toFixed(1)} s…`
+    );
+    setStatus('connecting');
+
+    reconnectScheduledRef.current = true;
+    reconnectTimerRef.current = setTimeout(() => {
+      reconnectTimerRef.current = null;
+      reconnectScheduledRef.current = false;
+      const cfg = configRef.current;
+      if (!cfg) return;
+      // If the user stopped the session meanwhile, mediaStreamRef was cleared
+      // and no reconnect should happen.
+      if (!mediaStreamRef.current) return;
+      startSessionRef.current?.(cfg, true);
+    }, delay);
+  }, []);
+
   const startSession = useCallback(
-    async (config: SessionConfig) => {
+    async (config: SessionConfig, isReconnect = false) => {
       cleanupResources('capturing');
       const attemptId = sessionAttemptIdRef.current;
       intentionalCloseRef.current = false;
+      configRef.current = config;
 
       setErrorMessage(null);
       setIsDisplayPolicyBlocked(false);
@@ -400,72 +470,87 @@ export function useMarketDubSession() {
       sourceTypeRef.current = config.sourceType;
       setActiveSourceType(config.sourceType);
 
-      let stream: MediaStream;
-      try {
-        if (config.sourceType === 'tab') {
-          if (!navigator.mediaDevices?.getDisplayMedia) {
-            throw new Error(
-              'getDisplayMedia is not supported in this browser context.'
-            );
-          }
-          const displayStream = await navigator.mediaDevices.getDisplayMedia({
-            video: true,
-            audio: {
-              echoCancellation: false,
-              noiseSuppression: false,
-              autoGainControl: false,
-            },
-          });
-
-          if (attemptId !== sessionAttemptIdRef.current) {
-            for (const t of displayStream.getTracks()) t.stop();
-            return;
-          }
-
-          const audioTracks = displayStream.getAudioTracks();
-          if (audioTracks.length === 0) {
-            for (const t of displayStream.getTracks()) t.stop();
-            throw new Error(
-              'No se detectó audio en la pestaña compartida. Activa la casilla "Compartir audio de la pestaña" en el selector del navegador.'
-            );
-          }
-
-          for (const vt of displayStream.getVideoTracks()) {
-            vt.stop();
-            displayStream.removeTrack(vt);
-          }
-          stream = displayStream;
-          setSourceLabel(
-            audioTracks[0].label || 'Audio de pestaña del navegador'
-          );
-        } else {
-          if (!navigator.mediaDevices?.getUserMedia) {
-            throw new Error('getUserMedia no está disponible en este navegador.');
-          }
-          const micStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-            },
-          });
-
-          if (attemptId !== sessionAttemptIdRef.current) {
-            for (const t of micStream.getTracks()) t.stop();
-            return;
-          }
-
-          const audioTracks = micStream.getAudioTracks();
-          stream = micStream;
-          setSourceLabel(audioTracks[0]?.label || 'Micrófono del sistema');
+      // On auto-reconnect the user is still live and the media stream from the
+      // previous attempt is still active: reuse it (requesting getDisplayMedia
+      // / getUserMedia again would pop a new browser permission picker).
+      let stream: MediaStream | null = null;
+      if (isReconnect && mediaStreamRef.current) {
+        const reusableTracks = mediaStreamRef.current.getAudioTracks();
+        if (
+          reusableTracks.length > 0 &&
+          reusableTracks.every((t) => t.readyState === 'live')
+        ) {
+          stream = mediaStreamRef.current;
         }
-      } catch (err: unknown) {
-        if (attemptId !== sessionAttemptIdRef.current) return;
-        const formatted = formatCaptureError(err, config.sourceType);
-        setIsDisplayPolicyBlocked(formatted.isDisplayPolicyBlocked);
-        setErrorMessage(formatted.message);
-        setStatus('error');
-        return;
+      }
+
+      if (!stream) {
+        try {
+          if (config.sourceType === 'tab') {
+            if (!navigator.mediaDevices?.getDisplayMedia) {
+              throw new Error(
+                'getDisplayMedia is not supported in this browser context.'
+              );
+            }
+            const displayStream = await navigator.mediaDevices.getDisplayMedia({
+              video: true,
+              audio: {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+              },
+            });
+
+            if (attemptId !== sessionAttemptIdRef.current) {
+              for (const t of displayStream.getTracks()) t.stop();
+              return;
+            }
+
+            const audioTracks = displayStream.getAudioTracks();
+            if (audioTracks.length === 0) {
+              for (const t of displayStream.getTracks()) t.stop();
+              throw new Error(
+                'No se detectó audio en la pestaña compartida. Activa la casilla "Compartir audio de la pestaña" en el selector del navegador.'
+              );
+            }
+
+            for (const vt of displayStream.getVideoTracks()) {
+              vt.stop();
+              displayStream.removeTrack(vt);
+            }
+            stream = displayStream;
+            setSourceLabel(
+              audioTracks[0].label || 'Audio de pestaña del navegador'
+            );
+          } else {
+            if (!navigator.mediaDevices?.getUserMedia) {
+              throw new Error('getUserMedia no está disponible en este navegador.');
+            }
+            const micStream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true,
+              },
+            });
+
+            if (attemptId !== sessionAttemptIdRef.current) {
+              for (const t of micStream.getTracks()) t.stop();
+              return;
+            }
+
+            const audioTracks = micStream.getAudioTracks();
+            stream = micStream;
+            setSourceLabel(audioTracks[0]?.label || 'Micrófono del sistema');
+          }
+        } catch (err: unknown) {
+          if (attemptId !== sessionAttemptIdRef.current) return;
+          const formatted = formatCaptureError(err, config.sourceType);
+          setIsDisplayPolicyBlocked(formatted.isDisplayPolicyBlocked);
+          setErrorMessage(formatted.message);
+          setStatus('error');
+          return;
+        }
       }
 
       mediaStreamRef.current = stream;
@@ -532,7 +617,13 @@ export function useMarketDubSession() {
         workletUrlRef.current = workletUrl;
         await inputCtx.audioWorklet.addModule(workletUrl);
 
-        if (attemptId !== sessionAttemptIdRef.current) return;
+        // Bail out if a newer attempt (or a stop) superseded this one while the
+        // worklet module was loading; also close the contexts we just created.
+        if (attemptId !== sessionAttemptIdRef.current) {
+          inputCtx.close().catch(() => {});
+          outputCtx.close().catch(() => {});
+          return;
+        }
 
         const workletNode = new AudioWorkletNode(
           inputCtx,
@@ -548,7 +639,14 @@ export function useMarketDubSession() {
 
         const wsProtocol =
           window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/live`);
+        let ws: WebSocket;
+        try {
+          ws = new WebSocket(`${wsProtocol}//${window.location.host}/ws/live`);
+        } catch {
+          // Immediate failure creating the socket: retry with backoff.
+          scheduleReconnect();
+          return;
+        }
         wsRef.current = ws;
 
         ws.onopen = () => {
@@ -584,6 +682,8 @@ export function useMarketDubSession() {
 
           if (msg.type === 'ready') {
             isSessionReadyRef.current = true;
+            reconnectAttemptRef.current = 0;
+            setErrorMessage(null);
             setStatus('live');
             return;
           }
@@ -611,7 +711,10 @@ export function useMarketDubSession() {
             setErrorMessage(
               msg.message || 'Error en la sesión de Gemini Live API.'
             );
-            cleanupResources('error');
+            // Keep the user "live": tear down transport and auto-reconnect with backoff.
+            reconnectScheduledRef.current = true;
+            cleanupResources('connecting');
+            scheduleReconnect();
             return;
           }
 
@@ -624,7 +727,9 @@ export function useMarketDubSession() {
                 msg.reason ||
                   `La sesión de Gemini Live se cerró inesperadamente (código ${msg.code ?? 'desconocido'}).`
               );
-              cleanupResources('error');
+              reconnectScheduledRef.current = true;
+              cleanupResources('connecting');
+              scheduleReconnect();
             } else {
               cleanupResources('idle');
             }
@@ -634,7 +739,9 @@ export function useMarketDubSession() {
         ws.onerror = () => {
           if (attemptId !== sessionAttemptIdRef.current) return;
           setErrorMessage('Error de conexión WebSocket con el servidor.');
-          cleanupResources('error');
+          reconnectScheduledRef.current = true;
+          cleanupResources('connecting');
+          scheduleReconnect();
         };
 
         ws.onclose = (ev) => {
@@ -645,11 +752,14 @@ export function useMarketDubSession() {
             return;
           }
           if (ev.code !== 1000 || statusRef.current === 'connecting') {
+            // Unexpected close while the user is still live -> auto-reconnect
             setErrorMessage(
               ev.reason ||
                 `Conexión WebSocket cerrada inesperadamente (${ev.code}).`
             );
-            cleanupResources('error');
+            reconnectScheduledRef.current = true;
+            cleanupResources('connecting');
+            scheduleReconnect();
           } else {
             cleanupResources('idle');
           }
@@ -728,7 +838,14 @@ export function useMarketDubSession() {
             ? err.message
             : 'No se pudo inicializar el motor de audio.';
         setErrorMessage(msg);
-        cleanupResources('error');
+        if (isReconnect) {
+          // Keep retrying with backoff instead of dropping to a hard error.
+          reconnectScheduledRef.current = true;
+          cleanupResources('connecting');
+          scheduleReconnect();
+        } else {
+          cleanupResources('error');
+        }
       }
     },
     [
@@ -737,11 +854,19 @@ export function useMarketDubSession() {
       clearAudioBuffer,
       computeGains,
       scheduleDubAudioChunk,
+      scheduleReconnect,
     ]
   );
 
+  useEffect(() => {
+    startSessionRef.current = startSession;
+  }, [startSession]);
+
   const reconfigureSession = useCallback(
     (config: Omit<SessionConfig, 'sourceType'>) => {
+      if (configRef.current) {
+        configRef.current = { ...configRef.current, ...config };
+      }
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       isSessionReadyRef.current = false;
@@ -762,6 +887,13 @@ export function useMarketDubSession() {
 
   useEffect(() => {
     return () => {
+      intentionalCloseRef.current = true;
+      reconnectScheduledRef.current = false;
+      configRef.current = null;
+      if (reconnectTimerRef.current !== null) {
+        clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
       cleanupResources('idle');
     };
   }, [cleanupResources]);
